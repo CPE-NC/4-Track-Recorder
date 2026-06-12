@@ -263,7 +263,7 @@
       </div>
       <div class="track-bottom">
         <label>LEVEL</label>
-        <input type="range" min="0" max="1.4" step="0.01" value="1">
+        <input type="range" min="0" max="2" step="0.01" value="1">
         <button class="small-btn loop-t">LOOP</button>
         <button class="small-btn clear">CLR</button>
       </div>
@@ -583,10 +583,28 @@
     return '';
   }
 
+  /* ---------- master bus: limiter before output ---------- */
+  let masterBus = null;
+  function getMasterBus(){
+    if (masterBus && masterBus.ctx === ctx) return masterBus;
+    const makeup = ctx.createGain();
+    makeup.gain.value = 1.0;
+    const lim = ctx.createDynamicsCompressor();
+    lim.threshold.value = -3;
+    lim.knee.value = 0;
+    lim.ratio.value = 20;
+    lim.attack.value = 0.003;
+    lim.release.value = 0.12;
+    makeup.connect(lim).connect(ctx.destination);
+    masterBus = { ctx, input: makeup };
+    return masterBus;
+  }
+
   /* ---------- playback ---------- */
   function startPlayback(fromSec){
     stopSources();
     tracks.forEach(t => { if (t.editOpen) closeEditor(t); });
+    const bus = getMasterBus();
     playStartCtxTime = ctx.currentTime + 0.03;
     playheadAtStart = fromSec;
     for (const t of tracks) {
@@ -596,7 +614,7 @@
       const g = ctx.createGain();
       g.gain.value = t.gain;
       t.liveGain = g;
-      src.connect(g).connect(ctx.destination);
+      src.connect(g).connect(bus.input);
       if (t.loopOn) {
         src.loop = true;
         src.start(playStartCtxTime, fromSec % t.buffer.duration);
@@ -698,10 +716,10 @@
       const blob = new Blob(recChunks, { type: recorder.mimeType });
       const arr = await blob.arrayBuffer();
       const decoded = await ctx.decodeAudioData(arr);
-      t.buffer = trimHead(decoded, latencyTrim);
+      t.buffer = normalize(trimHead(decoded, latencyTrim));
       t.label.style.display = 'none';
       drawWave(t);
-      setStatus('track ' + (recTrackIdx+1) + ' captured (' + fmt(t.buffer.duration) + '). tap its waveform to trim.');
+      setStatus('track ' + (recTrackIdx+1) + ' captured (' + fmt(t.buffer.duration) + ', +' + t._gainDb + ' dB). tap its waveform to trim.');
     } catch(e){
       setStatus('decode failed: ' + e.message, 'err');
     }
@@ -714,6 +732,27 @@
     const out = ctx.createBuffer(buf.numberOfChannels, buf.length - cut, buf.sampleRate);
     for (let ch = 0; ch < buf.numberOfChannels; ch++)
       out.getChannelData(ch).set(buf.getChannelData(ch).subarray(cut));
+    return out;
+  }
+
+  // peak-normalize a take to about -1 dBFS so quiet mic captures play back loud
+  function normalize(buf){
+    let peak = 0;
+    for (let ch = 0; ch < buf.numberOfChannels; ch++){
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < d.length; i++){ const a = Math.abs(d[i]); if (a > peak) peak = a; }
+    }
+    const t = tracks[recTrackIdx];
+    if (peak < 1e-4){ if (t) t._gainDb = '0'; return buf; }   // essentially silent, leave it
+    const target = 0.89;                                       // ~ -1 dBFS
+    let factor = target / peak;
+    factor = Math.min(factor, 64);                             // cap boost at +36 dB to avoid runaway noise
+    if (t) t._gainDb = (20 * Math.log10(factor)).toFixed(1);
+    const out = ctx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate);
+    for (let ch = 0; ch < buf.numberOfChannels; ch++){
+      const src = buf.getChannelData(ch), dst = out.getChannelData(ch);
+      for (let i = 0; i < src.length; i++) dst[i] = src[i] * factor;
+    }
     return out;
   }
 
@@ -877,11 +916,15 @@
     setStatus('bouncing mix…');
     const sr = 44100;
     const off = new OfflineAudioContext(2, Math.ceil(len*sr), sr);
+    const oLim = off.createDynamicsCompressor();
+    oLim.threshold.value = -3; oLim.knee.value = 0; oLim.ratio.value = 20;
+    oLim.attack.value = 0.003; oLim.release.value = 0.12;
+    oLim.connect(off.destination);
     for (const t of tracks) {
       if (!t.buffer || t.muted) continue;
       const s = off.createBufferSource(); s.buffer = t.buffer;
       const g = off.createGain(); g.gain.value = t.gain;
-      s.connect(g).connect(off.destination);
+      s.connect(g).connect(oLim);
       if (t.loopOn) { s.loop = true; s.start(0); s.stop(len); }
       else s.start(0);
     }
